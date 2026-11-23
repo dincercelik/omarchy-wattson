@@ -13,7 +13,8 @@ recommends. When drain goes over your threshold (12 W by default), you get a
 notification naming the main culprit. Clicking it opens the panel.
 
 Nothing is measured on AC power. The bar's watts reading comes straight from
-the battery and costs nothing; powertop only runs for the measurements.
+the battery (a small sysfs read every 30 seconds); powertop only runs for the
+measurements.
 
 ## Requirements
 
@@ -26,6 +27,9 @@ the battery and costs nothing; powertop only runs for the measurements.
 
     omarchy plugin add https://github.com/dincercelik/omarchy-wattson --enable
 
+The plugin lands in `~/.config/omarchy/plugins/dincercelik.wattson/` and is
+added to the right side of the bar. Then run the one-time setup below.
+
 ## Setup (once)
 
 powertop needs root. The setup script installs a root-owned copy of
@@ -37,13 +41,16 @@ refuses any other argument and the helper rejects it too.
     sudo ~/.config/omarchy/plugins/dincercelik.wattson/setup
 
 Where there's no terminal to type a password (for example a command run by an
-agent), use `pkexec` in place of `sudo` and approve the dialog. Until setup is
-done, the panel shows a notice with the command and a copy button.
+agent), use `pkexec` and approve the dialog:
+
+    pkexec ~/.config/omarchy/plugins/dincercelik.wattson/setup
+
+Until setup is done, the panel shows a notice with the command and a copy button.
 
 ## Using it
 
 - **Left-click** the bolt to open the panel. **Right-click** shows or hides the watts label.
-- **Measure now** runs a measurement right away, even on AC.
+- **Measure now** (or Enter while the panel is open) runs a measurement right away, even on AC.
 - **Check every** sets how often to measure on battery: 5, 10, 15, 30 or 60 minutes.
 - **Measure for** sets how long each measurement runs: 10, 20, 30 or 60 seconds.
   Longer gives steadier per-app numbers but uses more power while it runs.
@@ -69,7 +76,13 @@ These are in the shell's plugin settings, and the panel controls write to the sa
 | `cooldownMinutes` | 60 | Don't repeat a notification about the same culprit within this time |
 | `showWatts` | true | Show the watts label on the bar |
 
-From a script: `omarchy-shell dincercelik.wattson open | measure | toggleWatts | setInterval <min> | setDuration <sec>`.
+From a script or keybinding:
+
+    omarchy-shell dincercelik.wattson open          # also: close, toggle
+    omarchy-shell dincercelik.wattson measure
+    omarchy-shell dincercelik.wattson toggleWatts
+    omarchy-shell dincercelik.wattson setInterval 15   # minutes, 5-120
+    omarchy-shell dincercelik.wattson setDuration 20   # seconds: 10, 20, 30 or 60
 
 ## Privacy and security
 
@@ -77,6 +90,14 @@ From a script: `omarchy-shell dincercelik.wattson open | measure | toggleWatts |
 - powertop's report includes process command lines. Wattson only shows the
   program name, cleans and length-limits all text, and renders it as plain text.
 - Suggested commands are copied to the clipboard, never executed.
+
+## Updating
+
+    omarchy plugin update dincercelik.wattson
+
+setup installs a *copy* of the root helper, so an update to
+`bin/powertop-report` doesn't reach it on its own. If an update's notes say the
+helper changed, run setup again so the installed copy matches.
 
 ## Uninstall
 
