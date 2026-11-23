@@ -54,8 +54,8 @@ function notifyPlan(status, last, now, cooldownMinutes, thresholdWatts) {
   if (status.helper !== "ok") return none
   var w = status.battery.watts
   if (w === null || w === undefined) w = status.report ? status.report.dischargeWatts : null
-  var hasHigh = status.advice.some(function(a) { return a.level === "high" })
-  if (!(typeof w === "number" && w >= thresholdWatts) && !hasHigh) return none
+  // Only above the user's threshold: that is what the setting promises.
+  if (!(typeof w === "number" && w >= thresholdWatts)) return none
 
   var top = headline(status)
   if (!top) return none

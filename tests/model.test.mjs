@@ -35,6 +35,11 @@ test("quiet on AC, below threshold without high advice, or without powertop", ()
   assert.equal(Model.notifyPlan(status({ helper: "not-installed" }), null, 0, 60, 12).notify, false)
 })
 
+test("a busy app alone does not notify below the threshold", () => {
+  const busy = status({ battery: { onBattery: true, watts: 8 } })
+  assert.equal(Model.notifyPlan(busy, null, 0, 60, 12).notify, false)
+})
+
 test("formatting", () => {
   assert.equal(Model.hoursText(1.35), "1h 21m")
   assert.equal(Model.hoursText(0.5), "30m")
