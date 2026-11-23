@@ -1,0 +1,39 @@
+PowerTOP
+
+# System Information
+
+PowerTOP Version,2.16.1 ran at Mon Nov 23 14:52:04 2026
+
+# Top 10 Power Consumers
+
+Usage,Events/s,Category,Description,PW Estimate
+ 45.2 ms/s, 310.4,Process,[PID 4242] /usr/lib/chromium/chromium --type=renderer --lang=en-US, 3.12 W
+100.0%,,Device,Display backlight, 2.40 W
+ 12.1 ms/s,  80.2,Process,[PID 77] /usr/bin/<img src=x> --flag,a,b, 450 mW
+  3.0 ms/s, 120.0,Interrupt,[127] i915, 1.10 W
+ 1.0 pkts/s,,Device,Network interface: wlp229s0 (brcmfmac), 300 mW
+,,,,
+,,,,
+
+# Device Power Report
+
+Usage,Device Name,PW Estimate
+100.0%,Display backlight, 2.40 W
+100.0%,Display backlight, 2.40 W
+ 50.0%,Radio device: btusb, 400 mW
+  0.0%,runtime-pcspkr,  0 mW
+
+The battery reports a discharge rate of: , 14.6  W
+
+# Software Settings in Need of Tuning
+
+Description,Script
+VM dirty ratio,echo '50' > '/proc/sys/vm/dirty_ratio';
+Autosuspend for USB device Apple Internal Keyboard / Trackpad [Apple Inc.],echo 'auto' > '/sys/bus/usb/devices/5-5/power/control';
+Intel P-state minimum performance,echo '50' > '/sys/devices/system/cpu/intel_pstate/min_perf_pct';
+Runtime PM for PCI Device Intel Corporation Device 38ed,echo 'auto' > '/sys/bus/pci/devices/0000:00:14.0/power/control';
+
+# Untunable Software Issues
+
+Description
+I2C Device i2c-0 has no runtime power management

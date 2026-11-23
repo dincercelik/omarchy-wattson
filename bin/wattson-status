@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""Wattson status: battery state plus (optionally) a powertop report.
+
+Prints one JSON document on stdout. Modes:
+
+  wattson-status --battery      cheap: battery sysfs only, no root
+  wattson-status --battery --helper   also report whether setup has been run
+  wattson-status                full check when discharging (powertop)
+  wattson-status --force        full check even on AC
+  wattson-status --duration 30  measure for 10, 20, 30 or 60 s (default 20)
+
+powertop needs root. It is reached only through the helper installed by
+../setup (sudo -n, NOPASSWD for that path with no argument or one of the
+fixed lengths). Nothing
+from powertop's output is ever executed; text is cleaned and bounded before
+it reaches the panel or a notification.
+"""
+
+import csv
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+HELPER = "/usr/local/lib/wattson/powertop-report"
+SYS = "/sys/class"
+MAX_TEXT = 160
+MAX_CSV_BYTES = 2 * 1024 * 1024
+DURATIONS = (10, 20, 30, 60)
+
+BROWSERS = ("chromium", "chrome", "firefox", "brave", "vivaldi", "zen", "librewolf", "epiphany", "qutebrowser")
+ELECTRON = ("electron", "code", "slack", "discord", "spotify", "obsidian", "signal", "teams", "1password",
+            "whatsapp", "claude-desktop", "cursor", "notion")
+# Autosuspending these can make typing, the trackpad or audio lag on wake.
+RISKY_TUNABLE = re.compile(r"keyboard|trackpad|mouse|touch ?bar|headset|receiver|logitech|wacom|hid", re.I)
+# powertop's "good" values for these raise CPU performance floors; with a
+# power-saver profile active they make drain worse, not better.
+COUNTERPRODUCTIVE_TUNABLE = re.compile(r"energy performance|P-state minimum", re.I)
+
+# A process is worth mentioning from this much CPU or this many wakeups/s.
+PROC_CPU_PCT = 3.0
+PROC_WAKEUPS = 60.0
+
+
+# ---------------------------------------------------------------- helpers
+
+def clean(value, limit=MAX_TEXT):
+    """Plain, bounded, markup-free text for display and notifications."""
+    s = str(value if value is not None else "")
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", s)
+    s = s.replace("<", "‹").replace(">", "›").replace("&", "+")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def number(s):
+    m = re.search(r"-?\d+(?:\.\d+)?", s or "")
+    return float(m.group(0)) if m else None
+
+
+def watts(s):
+    """'1.23 W' / '456 mW' / '12 uW' -> watts, or None."""
+    m = re.search(r"(-?\d+(?:\.\d+)?)\s*([mµu]?)W\b", s or "")
+    if not m:
+        return None
+    v = float(m.group(1))
+    return v / 1000 if m.group(2) == "m" else v / 1e6 if m.group(2) in ("u", "µ") else v
+
+
+def cpu_pct(usage):
+    """powertop usage column -> % of one CPU: '2.2%', '21.8 ms/s', '149.4 us/s'."""
+    v = number(usage)
+    if v is None:
+        return None
+    if "ms/s" in usage:
+        return v / 10
+    if "us/s" in usage or "µs/s" in usage:
+        return v / 10000
+    if "%" in usage:
+        return v
+    return None
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def read_int(path):
+    v = read(path)
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def listdir(path):
+    try:
+        return sorted(os.listdir(path))
+    except OSError:
+        return []
+
+
+# ---------------------------------------------------------------- sysfs
+
+def read_battery(root=os.path.join(SYS, "power_supply")):
+    bat = None
+    ac_online = None
+    for name in listdir(root):
+        d = os.path.join(root, name)
+        kind = read(os.path.join(d, "type"))
+        if kind == "Battery" and bat is None and read(os.path.join(d, "present")) != "0":
+            bat = d
+        elif kind == "Mains":
+            online = read_int(os.path.join(d, "online"))
+            if online is not None:
+                ac_online = bool(online) or bool(ac_online)
+
+    if bat is None:
+        return {"present": False, "onBattery": False}
+
+    status = read(os.path.join(bat, "status")) or "Unknown"
+    capacity = read_int(os.path.join(bat, "capacity"))
+    power = read_int(os.path.join(bat, "power_now"))
+    current = read_int(os.path.join(bat, "current_now"))
+    voltage = read_int(os.path.join(bat, "voltage_now"))
+    energy = read_int(os.path.join(bat, "energy_now"))
+    charge = read_int(os.path.join(bat, "charge_now"))
+
+    w = None
+    if power:
+        w = abs(power) / 1e6
+    elif current and voltage:
+        w = abs(current) * voltage / 1e12
+
+    hours = None
+    if status == "Discharging":
+        if energy and power:
+            hours = energy / abs(power)
+        elif charge and current:
+            hours = charge / abs(current)
+
+    on_battery = status == "Discharging" or (ac_online is False and status != "Full")
+    return {
+        "present": True,
+        "status": status,
+        "capacity": capacity,
+        "watts": round(w, 2) if w is not None else None,
+        "hoursLeft": round(hours, 2) if hours is not None and hours < 100 else None,
+        "onBattery": on_battery,
+    }
+
+
+def read_hardware(root=SYS):
+    """Screen/keyboard backlight levels and Bluetooth radio state."""
+    hw = {"screenPct": None, "keyboardPct": None, "bluetoothOn": None}
+
+    best = None
+    for name in listdir(os.path.join(root, "backlight")):
+        d = os.path.join(root, "backlight", name)
+        cur, mx = read_int(os.path.join(d, "brightness")), read_int(os.path.join(d, "max_brightness"))
+        if cur is None or not mx or "appletb" in name:
+            continue
+        if best is None or mx > best[1]:
+            best = (cur, mx)
+    if best:
+        hw["screenPct"] = round(100 * best[0] / best[1])
+
+    for name in listdir(os.path.join(root, "leds")):
+        if "kbd_backlight" in name:
+            d = os.path.join(root, "leds", name)
+            cur, mx = read_int(os.path.join(d, "brightness")), read_int(os.path.join(d, "max_brightness"))
+            if cur is not None and mx:
+                hw["keyboardPct"] = round(100 * cur / mx)
+            break
+
+    for name in listdir(os.path.join(root, "rfkill")):
+        d = os.path.join(root, "rfkill", name)
+        if read(os.path.join(d, "type")) == "bluetooth":
+            on = read(os.path.join(d, "soft")) == "0" and read(os.path.join(d, "hard")) == "0"
+            hw["bluetoothOn"] = bool(hw["bluetoothOn"]) or on
+    return hw
+
+
+# ---------------------------------------------------------------- powertop CSV
+
+def sections(text):
+    out, name = {}, None
+    for line in text.splitlines():
+        if line.startswith("# "):
+            name = line[2:].strip()
+            out[name] = []
+        elif name is not None:
+            out[name].append(line)
+    return out
+
+
+def rows(lines):
+    """(header, data rows as field lists), skipping blanks and comma-only filler."""
+    header, data = None, []
+    for fields in csv.reader([l for l in lines if l.strip(" ,")]):
+        if header is None:
+            header = [h.strip() for h in fields]
+        else:
+            data.append(fields)
+    return header or [], data
+
+
+def split_row(fields, fixed, has_pw):
+    """`fixed` leading columns, then a description, then maybe a PW Estimate.
+    Rejoins descriptions that contained unquoted commas."""
+    head = fields[:fixed]
+    tail = fields[fixed:]
+    pw = None
+    if has_pw and len(tail) > 1:
+        pw = watts(tail[-1])
+        tail = tail[:-1]
+    return head, ",".join(tail).strip(), pw
+
+
+def process_name(desc):
+    d = re.sub(r"^\s*\[PID\s*\d+\]\s*", "", desc).strip()
+    if d.startswith("["):  # kernel thread, e.g. [irq/149-bce_dma]
+        return clean(d.strip("[]"), 40)
+    first = d.split(" ")[0] if d else ""
+    return clean(first.rsplit("/", 1)[-1] or d, 40)
+
+
+def parse_consumers(lines):
+    header, data = rows(lines)
+    has_pw = any("PW Estimate" in h for h in header)
+    out = []
+    for fields in data:
+        if len(fields) < 4:
+            continue
+        (usage, events, category), desc, pw = split_row(fields, 3, has_pw)
+        if not desc:
+            continue
+        cat = clean(category, 20)
+        out.append({
+            "usage": clean(usage, 20),
+            "cpu": cpu_pct(usage),
+            "events": number(events),
+            "category": cat,
+            "description": clean(desc),
+            "name": process_name(desc) if cat == "Process" else clean(desc, 60),
+            "kernel": cat != "Process" or re.match(r"^\s*\[PID\s*\d+\]\s*\[", desc) is not None,
+            "watts": round(pw, 3) if pw is not None else None,
+        })
+    return out[:10]
+
+
+def parse_devices(lines):
+    header, data = rows(lines)
+    has_pw = any("PW Estimate" in h for h in header)
+    out, seen = [], set()
+    for fields in data:
+        if len(fields) < 2:
+            continue
+        (usage,), name, pw = split_row(fields, 1, has_pw)
+        name = clean(name, 100)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append({"usage": clean(usage, 20), "name": name, "watts": round(pw, 3) if pw is not None else None})
+    return out
+
+
+def parse_tunables(lines):
+    _, data = rows(lines)
+    out = []
+    for fields in data:
+        if len(fields) < 2:
+            continue
+        desc, script = clean(fields[0], 120), ",".join(fields[1:]).strip()
+        if not script:
+            continue
+        out.append({
+            "description": desc,
+            "command": script[:400],
+            "risky": bool(RISKY_TUNABLE.search(desc)),
+            "counterproductive": bool(COUNTERPRODUCTIVE_TUNABLE.search(desc)),
+        })
+    return out[:60]
+
+
+def parse_report(text):
+    s = sections(text)
+    m = re.search(r"discharge rate of:\s*,\s*([\d.]+)\s*W", text)
+    consumers = parse_consumers(s.get("Top 10 Power Consumers", []))
+    return {
+        "dischargeWatts": float(m.group(1)) if m else None,
+        "consumers": consumers,
+        "apps": top_apps(consumers),
+        "devices": parse_devices(s.get("Device Power Report", [])),
+        "tunables": parse_tunables(s.get("Software Settings in Need of Tuning", [])),
+    }
+
+
+# ---------------------------------------------------------------- advice
+
+def fmt_w(w):
+    return ("%.1f W" % w) if w >= 1 else ("%d mW" % round(w * 1000))
+
+
+def hours_text(h):
+    if h is None:
+        return ""
+    m = int(round(h * 60))
+    return "%dh %02dm" % (m // 60, m % 60) if m >= 60 else "%dm" % m
+
+
+SERVICE_PATH = re.compile(r"^\s*\[PID\s*\d+\]\s*/(usr/)?(s?bin|lib(exec)?)/(systemd/)?[\w.+-]*d(\s|$)|^\s*\[PID\s*\d+\]\s*/usr/lib/systemd/")
+
+
+def is_service(desc):
+    """A system daemon (e.g. /usr/sbin/tailscaled, /usr/lib/systemd/...), not an app you'd quit."""
+    return bool(SERVICE_PATH.search(desc or ""))
+
+
+def group_processes(consumers):
+    """Sum CPU, wakeups and watts per process name (browsers run many)."""
+    groups = {}
+    for c in consumers:
+        if c["category"] != "Process" or c["kernel"]:
+            continue
+        g = groups.setdefault(c["name"], {"name": c["name"], "cpu": 0.0, "events": 0.0, "watts": None, "count": 0,
+                                          "service": is_service(c["description"])})
+        g["cpu"] += c.get("cpu") or 0
+        g["events"] += c.get("events") or 0
+        if c.get("watts") is not None:
+            g["watts"] = (g["watts"] or 0) + c["watts"]
+        g["count"] += 1
+    return list(groups.values())
+
+
+def process_tip(g):
+    w = g["watts"]
+    if w is not None:
+        if w < 0.3:
+            return None
+        cost, level = " (~%s)" % fmt_w(w), "high" if w >= 2 else "medium"
+    else:
+        if g["cpu"] < PROC_CPU_PCT and g["events"] < PROC_WAKEUPS:
+            return None
+        cost = " (%d%% CPU, %d wakeups/s)" % (round(g["cpu"]), round(g["events"]))
+        level = "high" if g["cpu"] >= 15 or g["events"] >= 300 else "medium"
+    low = g["name"].lower()
+    if g.get("service"):
+        return {"level": "low", "title": "%s is waking the CPU%s" % (g["name"], cost),
+                "detail": "A background service. Usually harmless; if it's a sync or VPN service you don't "
+                          "need right now, stopping it saves a little."}
+    if any(b in low for b in BROWSERS):
+        detail = ("Close tabs you aren't using, especially video, maps and live dashboards. "
+                  "Background tabs with timers keep the CPU awake.")
+    elif any(e in low for e in ELECTRON):
+        detail = "Electron apps poll and animate in the background. Quit it if you're not using it."
+    else:
+        detail = "Quit it or pause what it's doing if you don't need it right now."
+    return {"level": level, "title": "%s is busy%s" % (g["name"], cost), "detail": detail}
+
+
+def kernel_tips(consumers):
+    tips = []
+    gfx = [c for c in consumers if c["kernel"] and re.search(r"i915|\bxe\b|amdgpu|nouveau", c["description"])]
+    cpu = sum(c.get("cpu") or 0 for c in gfx)
+    ev = sum(c.get("events") or 0 for c in gfx)
+    w = sum(c.get("watts") or 0 for c in gfx)
+    if w >= 0.5 or cpu >= 2 or ev >= 80:
+        tips.append({
+            "level": "medium",
+            "title": "Graphics is busy" + (" (~%s)" % fmt_w(w) if w else ""),
+            "detail": "The GPU is redrawing often: video, animated pages, or a window that keeps repainting. "
+                      "Pause what you aren't watching.",
+        })
+    return tips
+
+
+def sudo_sh(script):
+    """A readable `sudo sh -c ...`: double quotes when nothing in the script
+    would expand inside them, otherwise shell-safe single quoting."""
+    if not re.search(r'["$`\\!]', script):
+        return 'sudo sh -c "%s"' % script
+    return "sudo sh -c " + shlex.quote(script)
+
+
+def top_apps(consumers, limit=6):
+    """User processes grouped by name, busiest first, for the panel list."""
+    apps = sorted(group_processes(consumers),
+                  key=lambda g: -(g["watts"] if g["watts"] is not None else g["cpu"] + g["events"] / 50))
+    return [{"name": g["name"], "cpu": round(g["cpu"], 1), "events": round(g["events"]),
+             "watts": round(g["watts"], 3) if g["watts"] is not None else None} for g in apps[:limit]]
+
+
+def advise(battery, report, hw=None, drain_threshold=12.0):
+    """Ordered, human advice: what is draining and what to do about it."""
+    hw = hw or {}
+    advice = []
+    # On AC the battery's reading is the charge rate, not drain.
+    total = (battery.get("watts") or report.get("dischargeWatts")) if battery.get("onBattery") else None
+    draining = bool(total and total >= drain_threshold)
+
+    if draining:
+        left = battery.get("hoursLeft")
+        advice.append({
+            "level": "high",
+            "title": "Draining fast: %s" % fmt_w(total),
+            "detail": ("About %s left at this rate. " % hours_text(left) if left else "")
+            + "That's above your %s warning threshold." % fmt_w(drain_threshold),
+        })
+
+    screen = hw.get("screenPct")
+    if screen is not None and screen >= 60:
+        advice.append({
+            "level": "high" if draining and screen >= 80 else "medium",
+            "title": "Screen brightness is %d%%" % screen,
+            "detail": "The backlight is usually the biggest single draw on a laptop. Dimming it is the quickest win.",
+            "command": "brightnessctl set 40%",
+        })
+
+    procs = sorted(group_processes(report.get("consumers", [])),
+                   key=lambda g: -(g["watts"] if g["watts"] is not None else g["cpu"] + g["events"] / 50))
+    for g in procs[:3]:
+        tip = process_tip(g)
+        if tip:
+            advice.append(tip)
+
+    advice.extend(kernel_tips(report.get("consumers", [])))
+
+    kbd = hw.get("keyboardPct")
+    if kbd is not None and kbd >= 30:
+        advice.append({
+            "level": "low", "title": "Keyboard backlight is %d%%" % kbd,
+            "detail": "Turn it down or off in a bright room.",
+        })
+
+    if hw.get("bluetoothOn") and draining:
+        advice.append({
+            "level": "low", "title": "Bluetooth is on",
+            "detail": "If nothing is connected, turning it off saves a little.",
+            "command": "rfkill block bluetooth",
+        })
+
+    tunables = report.get("tunables", [])
+    safe = [t for t in tunables if not t["risky"] and not t["counterproductive"]]
+    if safe:
+        script = " ".join(t["command"] for t in safe)
+        advice.append({
+            "level": "medium" if draining else "low",
+            "title": "%d power setting%s not tuned" % (len(safe), "" if len(safe) == 1 else "s"),
+            "detail": "powertop suggests these kernel settings. Copy the command and run it in a terminal; "
+                      "they reset at reboot. Left out: autosuspend for input devices, which can make the "
+                      "keyboard or trackpad lag, and CPU performance floors, which would raise drain "
+                      "under a power-saver profile.",
+            "command": sudo_sh(script),
+        })
+
+    rank = {"high": 0, "medium": 1, "low": 2}
+    advice.sort(key=lambda a: rank.get(a["level"], 3))  # stable: "Draining fast" stays first
+
+    if not any(a["level"] in ("high", "medium") for a in advice) and total:
+        advice.insert(0, {
+            "level": "low", "title": "Nothing stands out",
+            "detail": "Drawing %s. No single process or device is using much power." % fmt_w(total),
+        })
+    return advice
+
+
+# ---------------------------------------------------------------- main
+
+def parse_duration(value):
+    """Snap to an allowed measurement length; sudoers allows only these."""
+    try:
+        v = int(float(value))
+    except (TypeError, ValueError):
+        return 20
+    return min(DURATIONS, key=lambda d: (abs(d - v), d))
+
+
+def helper_state():
+    """Is the helper installed and allowed, without running powertop?"""
+    if not os.path.exists(HELPER):
+        return "not-installed"
+    try:
+        p = subprocess.run(["sudo", "-n", "-l", HELPER, "20"], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return "failed"
+    return "ok" if p.returncode == 0 else "denied"
+
+
+def run_helper(seconds=20):
+    if not os.path.exists(HELPER):
+        return "not-installed", None, "Run the plugin's setup script once to let it run powertop."
+    try:
+        p = subprocess.run(["sudo", "-n", HELPER, str(seconds)], capture_output=True, timeout=seconds + 60)
+    except subprocess.TimeoutExpired:
+        return "failed", None, "powertop took too long."
+    except OSError as e:
+        return "failed", None, clean(e)
+    if p.returncode != 0:
+        err = clean(p.stderr.decode("utf-8", "replace"), 200)
+        if "password" in err or "not allowed" in err:
+            return "denied", None, "sudo won't run the powertop helper with this length. Re-run setup."
+        return "failed", None, err or "powertop exited with %d" % p.returncode
+    return "ok", p.stdout[:MAX_CSV_BYTES].decode("utf-8", "replace"), ""
+
+
+def main(argv):
+    threshold = 12.0
+    seconds = 20
+    for i, a in enumerate(argv):
+        if a == "--threshold" and i + 1 < len(argv):
+            try:
+                threshold = max(1.0, min(100.0, float(argv[i + 1])))
+            except ValueError:
+                pass
+        if a == "--duration" and i + 1 < len(argv):
+            seconds = parse_duration(argv[i + 1])
+
+    battery = read_battery()
+    out = {"checkedAt": int(time.time()), "battery": battery}
+    if "--battery" in argv:
+        if "--helper" in argv:
+            out["helper"] = helper_state()
+        print(json.dumps(out))
+        return 0
+
+    if not battery.get("onBattery") and "--force" not in argv:
+        out.update(helper="skipped", report=None, advice=[])
+        print(json.dumps(out))
+        return 0
+
+    state, text, error = run_helper(seconds)
+    report = parse_report(text) if text else None
+    battery = read_battery()  # powertop ran ~20 s; refresh the reading
+    out.update(battery=battery, helper=state, error=error, report=report,
+               advice=advise(battery, report, read_hardware(), threshold) if report else [])
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

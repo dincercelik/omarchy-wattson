@@ -1,0 +1,29 @@
+PowerTOP
+
+# Top 10 Power Consumers
+
+Usage,Events/s,Category,Description
+  2.2%,769.1,Timer,tick_nohz_handler
+  1.1%, 94.4,Interrupt,[7] sched(softirq)
+  9.5%, 36.3,Process,"[PID 105031] /usr/bin/node --title=a,b /srv/app.js "
+  0.1%, 31.8,Process,[PID 147] [irq/149-bce_dma]
+  2.6%, 16.4,kWork,intel_atomic_commit_work	[i915]
+  0.0%, 25.0,kWork,engine_retire	[i915]
+  0.3%, 43.6,Process,"[PID 7508] /usr/lib/chromium/chromium --type=gpu-process --enable-crash-reporter=,Arch Linux "
+  0.4%, 40.0,Process,[PID 7600] /usr/lib/chromium/chromium --type=renderer
+  1.5%, 17.2,Interrupt,[186] i915
+
+# Device Power Report
+
+Usage,Device Name
+100.0%,Display backlight
+
+The battery reports a discharge rate of: , 12.5  W
+
+# Software Settings in Need of Tuning
+
+Description,Script
+Autogroup scheduling,echo '0' > '/proc/sys/kernel/sched_autogroup_enabled';
+Intel energy performance preference,for i in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo 'balance_performance' > $i; done;
+
+# Untunable Software Issues

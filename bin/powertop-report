@@ -1,0 +1,16 @@
+#!/bin/sh
+# Root helper for the Wattson plugin. Installed root-owned by ../setup to
+# /usr/local/lib/wattson/powertop-report. sudoers allows it only with no
+# argument or with one of the fixed lengths below, so it can only ever run a
+# plain powertop measurement.
+set -eu
+PATH=/usr/bin:/bin
+case "${1:-20}" in
+  10 | 20 | 30 | 60) secs=${1:-20} ;;
+  *) echo "measurement length must be 10, 20, 30 or 60 seconds" >&2; exit 2 ;;
+esac
+[ $# -le 1 ] || { echo "too many arguments" >&2; exit 2; }
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT INT TERM
+powertop --quiet --time="$secs" --csv="$dir/report.csv" >/dev/null 2>&1 </dev/null
+head -c 2097152 "$dir/report.csv"

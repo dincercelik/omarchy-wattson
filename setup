@@ -1,0 +1,58 @@
+#!/bin/sh
+# One-time setup for the Wattson plugin: lets your user run powertop's
+# fixed-length report (10, 20, 30 or 60 s) without a password, and nothing else.
+#
+#   sudo ~/.config/omarchy/plugins/dincercelik.wattson/setup            install
+#   sudo ~/.config/omarchy/plugins/dincercelik.wattson/setup --remove   uninstall
+#   pkexec ~/.config/omarchy/plugins/dincercelik.wattson/setup          without a terminal
+set -eu
+
+user=${SUDO_USER:-}
+if [ -z "$user" ] && [ -n "${PKEXEC_UID:-}" ]; then
+  user=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+fi
+dest=/usr/local/lib/wattson
+rule=/etc/sudoers.d/wattson
+here=$(cd "$(dirname "$0")" && pwd)
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Run with sudo (or pkexec): sudo $0" >&2
+  exit 1
+fi
+
+# Earlier versions of this plugin were called Battery Drain.
+rm -f /etc/sudoers.d/battery-drain
+rm -rf /usr/local/lib/battery-drain
+
+if [ "${1:-}" = "--remove" ]; then
+  rm -f "$rule"
+  rm -rf "$dest"
+  echo "Wattson helper removed."
+  exit 0
+fi
+
+if [ -z "$user" ] || [ "$user" = root ]; then
+  echo "Run this through sudo or pkexec from your own account so it knows which user to allow." >&2
+  exit 1
+fi
+
+command -v powertop >/dev/null || { echo "powertop isn't installed: omarchy pkg add powertop" >&2; exit 1; }
+
+install -d -o root -g root -m 0755 "$dest"
+install -o root -g root -m 0755 "$here/bin/powertop-report" "$dest/powertop-report"
+
+tmp=$(mktemp)
+h="$dest/powertop-report"
+printf '%s ALL=(root) NOPASSWD: %s "", %s 10, %s 20, %s 30, %s 60\n' "$user" "$h" "$h" "$h" "$h" "$h" > "$tmp"
+if visudo -cf "$tmp" >/dev/null; then
+  install -o root -g root -m 0440 "$tmp" "$rule"
+  rm -f "$tmp"
+else
+  rm -f "$tmp"
+  echo "Generated sudoers rule failed validation; nothing installed." >&2
+  exit 1
+fi
+
+echo "Wattson helper installed for $user."
+echo "  $dest/powertop-report  (root-owned; lengths 10, 20, 30 or 60 s only)"
+echo "  $rule"

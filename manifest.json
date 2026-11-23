@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "id": "dincercelik.wattson",
+  "name": "Wattson",
+  "version": "0.1.0",
+  "author": "Dincer Celik",
+  "license": "MIT",
+  "description": "Tells you what is draining your laptop battery and what to do about it. While on battery it runs short powertop measurements and turns them into plain advice and notifications.",
+  "homepage": "https://github.com/dincercelik/omarchy-wattson",
+  "repository": "https://github.com/dincercelik/omarchy-wattson",
+  "keywords": [
+    "battery",
+    "power",
+    "powertop",
+    "laptop",
+    "drain",
+    "energy",
+    "watts"
+  ],
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Wattson",
+    "description": "Power draw on the bar, and powertop-based advice on what is draining the battery.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "intervalMinutes": 15,
+      "thresholdWatts": 12,
+      "notify": true,
+      "cooldownMinutes": 60,
+      "showWatts": true,
+      "measureSeconds": "20"
+    },
+    "schema": [
+      {
+        "key": "intervalMinutes",
+        "type": "integer",
+        "label": "Measure every (minutes)",
+        "description": "How often to run a 20-second powertop measurement while on battery. Nothing runs on AC power.",
+        "min": 5,
+        "max": 120,
+        "step": 5,
+        "defaultValue": 15
+      },
+      {
+        "key": "measureSeconds",
+        "type": "enum",
+        "label": "Measure for (seconds)",
+        "description": "How long each powertop measurement runs. Longer gives steadier per-app numbers but uses more power while it runs.",
+        "options": [
+          "10",
+          "20",
+          "30",
+          "60"
+        ],
+        "defaultValue": "20"
+      },
+      {
+        "key": "thresholdWatts",
+        "type": "integer",
+        "label": "Warn above (watts)",
+        "description": "Highlight the bar icon and notify when the battery drains faster than this.",
+        "min": 3,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 12
+      },
+      {
+        "key": "notify",
+        "type": "boolean",
+        "label": "Send notifications",
+        "description": "Notify with the main culprit and what to do when drain is high.",
+        "defaultValue": true
+      },
+      {
+        "key": "cooldownMinutes",
+        "type": "integer",
+        "label": "Repeat a notification after (minutes)",
+        "description": "Don't notify about the same culprit again within this time.",
+        "min": 5,
+        "max": 480,
+        "step": 5,
+        "defaultValue": 60
+      },
+      {
+        "key": "showWatts",
+        "type": "boolean",
+        "label": "Show watts on the bar",
+        "description": "Show the current power draw next to the icon while on battery.",
+        "defaultValue": true
+      }
+    ]
+  }
+}
